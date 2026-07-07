@@ -1,0 +1,23 @@
+[package]
+name = "sandbox-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Adversarial in-sandbox verifier for a bubblewrap game launcher profile"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "sandbox-probe"
+path = "src/main.rs"
+
+[dependencies]
+# Only libc: we need raw kill(2), ptrace(2) and statfs(2) which std does not
+# expose. Everything else (fs, net, env) comes from std. No serde: the JSON
+# output is a flat array of {check,status,detail} and is hand-serialized.
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
