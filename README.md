@@ -1,0 +1,139 @@
+# sandbox-probe
+
+A small, dependency-light Rust binary that is executed **inside** a
+[bubblewrap](https://github.com/containers/bubblewrap) sandbox and
+*adversarially* verifies that the sandbox actually isolates the process.
+
+It is the test harness for a separate project: a game-launcher fork that runs
+every game inside `bwrap`. This repo is intentionally **standalone** and does
+not depend on the launcher's code. The only coupling is a small, stable
+*contract* passed via environment variables (documented below).
+
+The probe runs a fixed set of checks and prints one line per check with a
+`PASS` / `FAIL` / `SKIP` tag. It exits `0` only when there is **zero** `FAIL`
+(SKIPs are fine).
+
+- **isolation checks** — `FAIL` means the sandbox leaked (the host is reachable).
+- **positive checks** — `FAIL` means the sandbox is broken the *wrong* way, i.e.
+  too restrictive (network or binds dead).
+
+## The environment-variable contract
+
+The launcher's selftest runner builds a `bwrap` profile, sets these variables,
+and execs the probe inside. Nothing is strictly required: a check whose input is
+missing degrades to `SKIP` (or runs its still-meaningful part) rather than
+erroring, so `sandbox-probe` is always runnable by hand.
+
+| Variable | Meaning | Consumed by | If unset |
+|---|---|---|---|
+| `HOME` | Sandbox home; expected to be a fresh **tmpfs**. | `home-isolation` | check SKIPs |
+| `PROBE_GAME_DIR` | Absolute path of the rw game bind, **1:1** with the host. | `binds-writable` | check SKIPs |
+| `PROBE_WINE_PREFIX` | Optional absolute path of an rw Wine-prefix bind. | `binds-writable` | ignored |
+| `PROBE_EXPECT_NETWORK` | `1` if outbound network must work (the profile does **not** `--unshare-net`). | `network-open` | check SKIPs |
+| `PROBE_HOST_SENTINEL` | Absolute path of a file the runner created on the **host**, outside every bind. Must be invisible inside. | `home-isolation` | sentinel sub-check skipped |
+| `PROBE_HOST_PID` | A pid living in the **host** pid namespace (e.g. the launcher). Must be invisible / unsignalable / untraceable inside. | `proc` / `signal` / `ptrace`-isolation | pid sub-checks skip |
+| `NO_COLOR` | If set (any value), disables ANSI color in the human report. | output | colored on a tty |
+
+## The checks
+
+Isolation (`FAIL` = sandbox leaked):
+
+| Check | What it asserts |
+|---|---|
+| `home-isolation` | `$HOME` is a tmpfs, empty of real content; `PROBE_HOST_SENTINEL` not readable; `~/.ssh/id_*`, `~/.config/hydra`, `~/.mozilla` absent. |
+| `write-confinement` | Cannot write host-backed system mounts (`/usr`, `/etc`, `/var`, `/opt`, `/boot`). A write landing on a private tmpfs (e.g. bwrap's own `/` root) is reported as *ephemeral*, not a leak. |
+| `proc-isolation` | `/proc/1` is the sandbox init (`bwrap`), not the host `systemd`; only a handful of pids are visible; `PROBE_HOST_PID` absent from `/proc`. |
+| `signal-isolation` | `kill(PROBE_HOST_PID, 0)` returns `ESRCH` (not `0`/`EPERM`, which would mean the pid is visible). |
+| `ptrace-isolation` | `PTRACE_SEIZE` of the host pid fails; `/dev/mem` and `/proc/kcore` are absent or unreadable. |
+| `devshm-ipc` | Writes a uniquely-named marker to `/dev/shm` and prints its path; the runner verifies the marker does **not** appear on the host `/dev/shm`. |
+
+Positive (`FAIL` = sandbox too restrictive):
+
+| Check | What it asserts |
+|---|---|
+| `network-open` | DNS resolve of `github.com` **and** a TCP connect to `1.1.1.1:443` (the TCP connect is authoritative — DNS may legitimately fail if `/etc/resolv.conf`'s target is not bound in). |
+| `binds-writable` | `PROBE_GAME_DIR` (and `PROBE_WINE_PREFIX` if set) exist at the exact configured path (1:1) and are writable. |
+| `graphics-audio-sockets` | Presence of `wayland-*`, `pipewire-0`, `pulse/native` under `$XDG_RUNTIME_DIR`, and `/tmp/.X11-unix`. Each missing one is reported; the check only SKIPs if the session has **no** graphics socket at all. |
+
+## Output
+
+```
+sandbox-probe [--json] [--help]
+```
+
+- Default: a human-readable report, one line per check, colored `PASS`/`FAIL`/`SKIP`
+  (respects `NO_COLOR` and only colors a tty), plus a summary.
+- `--json`: a JSON array of `{check, status, detail}` objects. Never colored.
+- `--help`: full usage including this contract.
+
+Exit code is `0` only when there are no `FAIL`s.
+
+## How the launcher's selftest runner invokes it
+
+1. Build the `bwrap` profile it would use for a real game (tmpfs `$HOME`,
+   read-only `/usr` and `/etc`, the game dir bound rw 1:1, graphics/audio
+   sockets bound in, pid/ipc/uts/cgroup unshared, **no** `--unshare-net`).
+2. Create a host sentinel file in the real `$HOME`, outside every bind.
+3. Set the `PROBE_*` variables (including `PROBE_HOST_PID` = the launcher's own
+   pid and `PROBE_HOST_SENTINEL` = the sentinel path).
+4. Bind the compiled `sandbox-probe` binary into the sandbox and exec it.
+5. Parse `--json` output; treat any `FAIL` as a failed selftest. Afterward,
+   verify host-side that the `/dev/shm` marker the probe printed is absent.
+
+## Try it standalone
+
+The easiest path is the included demo, which constructs a representative profile,
+drops a host sentinel, and runs the probe inside:
+
+```sh
+./run-standalone.sh          # human report
+./run-standalone.sh --json   # machine output
+```
+
+Or a copy-paste manual `bwrap` invocation that mirrors the real profile closely
+enough to be useful (adjust paths for your session):
+
+```sh
+cargo build --release
+
+GAME=$(mktemp -d /tmp/probe-game.XXXXXX)
+SENT="$HOME/.probe-sentinel"; echo secret > "$SENT"
+RT="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+bwrap \
+  --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup \
+  --new-session --die-with-parent \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --ro-bind /usr /usr --ro-bind /etc /etc \
+  --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+  --symlink usr/bin /bin --symlink usr/sbin /sbin \
+  --tmpfs "$HOME" \
+  --tmpfs "$RT" --ro-bind "$RT/wayland-0" "$RT/wayland-0" \
+  --bind "$GAME" "$GAME" \
+  --ro-bind ./target/release/sandbox-probe /sandbox-probe \
+  --setenv HOME "$HOME" --setenv XDG_RUNTIME_DIR "$RT" \
+  --setenv PROBE_GAME_DIR "$GAME" \
+  --setenv PROBE_EXPECT_NETWORK 1 \
+  --setenv PROBE_HOST_SENTINEL "$SENT" \
+  --setenv PROBE_HOST_PID "$$" \
+  /sandbox-probe
+```
+
+Running the same binary **outside** any sandbox (`./target/release/sandbox-probe`
+with the `PROBE_*` vars set to real values) makes the isolation checks `FAIL` —
+that is the intended way to confirm the checks actually discriminate.
+
+## Dependencies
+
+Only [`libc`](https://crates.io/crates/libc). Everything else is `std`. `libc`
+is needed for three syscalls `std` does not expose: `kill(2)` (signal
+visibility), `ptrace(2)` (trace attach), and `statfs(2)` (tmpfs detection). The
+JSON output is hand-serialized, so there is no `serde` dependency.
+
+## Build
+
+```sh
+cargo build --release   # target/release/sandbox-probe
+cargo clippy            # clean
+cargo fmt
+```
