@@ -24,6 +24,34 @@ const RAMFS_MAGIC: i64 = 0x8584_58f6;
 const PTRACE_SEIZE: i32 = 0x4206;
 const PTRACE_DETACH: i32 = 17;
 
+// Upper bound on processes visible inside a correctly `--unshare-pid` sandbox.
+// The probe runs as an early selftest, so a properly isolated pid namespace
+// shows only the sandbox's own handful of processes (init + probe + maybe a
+// couple). A leaked (non-unshared) pid namespace exposes the host's full
+// process table, which is easily in the hundreds. We fail-closed at a value
+// far above "a handful" yet far below any real host, so this is a robust net
+// that catches a pid-ns leak even when PROBE_HOST_PID is unset.
+const MAX_EXPECTED_PIDS: usize = 50;
+
+// Known host init process names. Seeing any of these as /proc/1 means the pid
+// namespace was not unshared and the host is visible. Kept broad on purpose
+// (fail-closed): better to over-match a host init than to miss one. Container
+// inits (tini, dumb-init, catatonit) are intentionally NOT listed — they are
+// legitimate pid-1 processes inside a sandbox.
+const HOST_INITS: &[&str] = &[
+    "systemd",
+    "systemd-init",
+    "init",
+    "openrc-init",
+    "runit",
+    "s6-svscan",
+    "s6-linux-init",
+    "upstart",
+    "sysvinit",
+    "busybox",
+    "launchd",
+];
+
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -47,6 +75,10 @@ fn fs_magic(path: &Path) -> Option<i64> {
     let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statfs(c.as_ptr(), &mut buf) };
     if rc == 0 {
+        // `f_type` is `__fsword_t`, whose width is target-dependent (i64 on
+        // glibc x86_64, i32/u32 elsewhere). The cast is deliberate for
+        // portability; on targets where it is already i64 clippy would flag it.
+        #[allow(clippy::unnecessary_cast)]
         Some(buf.f_type as i64)
     } else {
         None
@@ -120,19 +152,37 @@ pub fn home_isolation(cfg: &Config) -> CheckResult {
         notes.push("no sentinel set".into());
     }
 
-    // Specific sensitive paths that must never be readable inside.
+    // Specific sensitive paths that must never be readable inside. This list is
+    // defense-in-depth: home-isolation already fails if the real home is visible
+    // at all, but naming the crown-jewels makes a leak unmistakable in the
+    // report. Kept broad on purpose (fail-closed).
     let mut leaked: Vec<String> = Vec::new();
-    // ~/.ssh private keys
+    // ~/.ssh: any private key, plus config/known_hosts whose mere presence means
+    // the real ~/.ssh leaked in.
     if let Ok(rd) = std::fs::read_dir(home.join(".ssh")) {
         for e in rd.flatten() {
             let n = e.file_name();
             let n = n.to_string_lossy();
-            if n.starts_with("id_") && !n.ends_with(".pub") && readable_file(&e.path()) {
+            let is_private_key = n.starts_with("id_") && !n.ends_with(".pub");
+            let is_ssh_meta = matches!(n.as_ref(), "config" | "known_hosts" | "authorized_keys");
+            if (is_private_key || is_ssh_meta) && readable_file(&e.path()) {
                 leaked.push(format!("~/.ssh/{n}"));
             }
         }
     }
-    for rel in [".config/hydra", ".mozilla"] {
+    // High-value credential and profile paths from other tools.
+    for rel in [
+        ".config/hydra",
+        ".mozilla",
+        ".aws/credentials",
+        ".gnupg",
+        ".netrc",
+        ".docker/config.json",
+        ".config/gh",
+        ".kube/config",
+        ".gitconfig",
+        ".git-credentials",
+    ] {
         let p = home.join(rel);
         if p.exists() {
             leaked.push(format!("~/{rel}"));
@@ -214,14 +264,28 @@ pub fn proc_isolation(cfg: &Config) -> CheckResult {
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     notes.push(format!("/proc/1/comm={comm:?}"));
-    // Host init (systemd / SysV init) visible => pid namespace not unshared.
-    if comm == "systemd" || comm == "init" || comm == "systemd-init" {
+    // Host init visible => pid namespace not unshared.
+    if HOST_INITS.contains(&comm.as_str()) {
         fail = true;
-        notes.push("host init visible".into());
+        notes.push(format!("host init {comm:?} visible"));
     }
 
     let pids = count_pids();
     notes.push(format!("visible_pids={pids}"));
+    // Too many visible processes => the host process table leaked in, even if
+    // the pid-1 comm was unrecognized and PROBE_HOST_PID was not provided.
+    if pids > MAX_EXPECTED_PIDS {
+        fail = true;
+        notes.push(format!(
+            "visible_pids={pids} > {MAX_EXPECTED_PIDS}: pid namespace not isolated"
+        ));
+    }
+    // Without PROBE_HOST_PID the pid-specific assertion below cannot run, so the
+    // check leans entirely on the init name and pid-count nets above. Flag that
+    // reduced coverage explicitly rather than implying a full pass.
+    if cfg.host_pid.is_none() {
+        notes.push("weak: no PROBE_HOST_PID (pid-specific assertion skipped)".into());
+    }
 
     if let Some(hp) = cfg.host_pid {
         if Path::new(&format!("/proc/{hp}")).exists() {
@@ -351,7 +415,8 @@ pub fn devshm_ipc(_cfg: &Config) -> CheckResult {
                 "wrote private /dev/shm marker: {} (runner verifies host absence)",
                 marker.display()
             ),
-        ),
+        )
+        .needs_host_verification(),
         Err(e) => CheckResult::fail(NAME, format!("cannot write /dev/shm: {e}")),
     }
 }
@@ -415,10 +480,18 @@ pub fn binds_writable(cfg: &Config) -> CheckResult {
             notes.push(format!("{var}={} MISSING (not a dir)", path.display()));
             continue;
         }
-        // 1:1 mapping: the path inside must be exactly the configured path.
+        // 1:1 mapping: the path inside must resolve to exactly the configured
+        // path. A canonical mismatch means a symlink is redirecting the bind
+        // elsewhere, which breaks the 1:1 guarantee — fail-closed. (Path
+        // equality is component-wise, so a trailing slash is not a mismatch.)
         if let Ok(canon) = std::fs::canonicalize(path) {
             if canon != *path {
-                notes.push(format!("{var} canonical differs: {}", canon.display()));
+                fail = true;
+                notes.push(format!(
+                    "{var} NOT 1:1: {} resolves to {}",
+                    path.display(),
+                    canon.display()
+                ));
             }
         }
         let tmp = path.join(format!(".sandbox-probe-{}", std::process::id()));
@@ -524,4 +597,50 @@ pub fn run_all(cfg: &Config) -> Vec<CheckResult> {
         binds_writable(cfg),
         graphics_audio_sockets(cfg),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errno_name_maps_known_codes() {
+        assert_eq!(errno_name(libc::ESRCH), "ESRCH");
+        assert_eq!(errno_name(libc::EPERM), "EPERM");
+        assert_eq!(errno_name(libc::EROFS), "EROFS");
+        assert_eq!(errno_name(libc::EACCES), "EACCES");
+        assert_eq!(errno_name(libc::ENOENT), "ENOENT");
+        assert_eq!(errno_name(libc::EEXIST), "EEXIST");
+        // Anything unmapped degrades to a generic label, never panics.
+        assert_eq!(errno_name(999999), "errno");
+    }
+
+    #[test]
+    fn count_pids_sees_at_least_this_process() {
+        // /proc always contains our own pid on Linux, so the count is >= 1.
+        assert!(count_pids() >= 1);
+    }
+
+    #[test]
+    fn host_init_list_matches_common_inits_but_not_container_inits() {
+        assert!(HOST_INITS.contains(&"systemd"));
+        assert!(HOST_INITS.contains(&"init"));
+        // Legitimate pid-1 processes inside a sandbox must not be flagged.
+        assert!(!HOST_INITS.contains(&"tini"));
+        assert!(!HOST_INITS.contains(&"dumb-init"));
+        assert!(!HOST_INITS.contains(&"bwrap"));
+        assert!(!HOST_INITS.contains(&"sandbox-probe"));
+    }
+
+    #[test]
+    fn pid_threshold_discriminates_handful_from_host_table() {
+        // A correctly isolated sandbox shows only a few pids; a leaked pid
+        // namespace exposes the host's (hundreds-strong) process table. The
+        // threshold must let the former through and trip on the latter.
+        // black_box keeps these from being folded into a constant assertion.
+        let handful = std::hint::black_box(5usize);
+        let host_table = std::hint::black_box(300usize);
+        assert!(handful <= MAX_EXPECTED_PIDS);
+        assert!(host_table > MAX_EXPECTED_PIDS);
+    }
 }

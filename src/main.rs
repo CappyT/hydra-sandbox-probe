@@ -20,8 +20,11 @@ USAGE:
     only when there are zero FAILs (SKIPs are fine).
 
 FLAGS:
-    --json      Emit a JSON array of {check, status, detail} instead of the
-                human-readable report. Never colored.
+    --json      Emit a JSON array of {check, status, detail,
+                requires_host_verification} instead of the human-readable
+                report. Never colored. A check with requires_host_verification
+                = true is only provisional: its PASS still needs a host-side
+                confirmation step (see devshm-ipc).
     -h, --help  Show this help (including the env-var contract) and exit.
 
 ENVIRONMENT (the sandbox contract):
@@ -44,15 +47,20 @@ ENVIRONMENT (the sandbox contract):
 
 CHECKS:
     isolation (FAIL = sandbox leaked):
-      home-isolation        real home / sentinel / ssh keys not visible
+      home-isolation        real home / sentinel / ssh keys / credentials
+                            (aws, gnupg, netrc, docker, gh, ...) not visible
       write-confinement     cannot write host-backed /usr, /etc, /var, ...
-      proc-isolation        /proc/1 is the sandbox init, host pid absent
+      proc-isolation        /proc/1 is not a host init, host pid absent, and
+                            few pids visible (a large count = pid ns leaked)
       signal-isolation      kill(host_pid,0) == ESRCH
       ptrace-isolation      cannot ptrace host pid; /dev/mem,/proc/kcore closed
-      devshm-ipc            writes a private /dev/shm marker (runner checks host)
+      devshm-ipc            writes a private /dev/shm marker; PASS is provisional
+                            (requires_host_verification) until the runner
+                            confirms the marker is absent on the host
     positive (FAIL = sandbox too restrictive / broken the wrong way):
       network-open          DNS + TCP to 1.1.1.1:443 works
-      binds-writable        PROBE_GAME_DIR / PROBE_WINE_PREFIX exist 1:1 and rw
+      binds-writable        PROBE_GAME_DIR / PROBE_WINE_PREFIX exist 1:1 (a
+                            symlink-redirected path FAILs) and are rw
       graphics-audio-sockets  wayland/pipewire/pulse/X11 sockets present
 ";
 

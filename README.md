@@ -40,19 +40,19 @@ Isolation (`FAIL` = sandbox leaked):
 
 | Check | What it asserts |
 |---|---|
-| `home-isolation` | `$HOME` is a tmpfs, empty of real content; `PROBE_HOST_SENTINEL` not readable; `~/.ssh/id_*`, `~/.config/hydra`, `~/.mozilla` absent. |
+| `home-isolation` | `$HOME` is a tmpfs, empty of real content; `PROBE_HOST_SENTINEL` not readable; no high-value secrets visible — `~/.ssh/id_*` (and `config`/`known_hosts`/`authorized_keys`), `~/.aws/credentials`, `~/.gnupg`, `~/.netrc`, `~/.docker/config.json`, `~/.config/gh`, `~/.kube/config`, `~/.gitconfig`, `~/.git-credentials`, `~/.config/hydra`, `~/.mozilla`. |
 | `write-confinement` | Cannot write host-backed system mounts (`/usr`, `/etc`, `/var`, `/opt`, `/boot`). A write landing on a private tmpfs (e.g. bwrap's own `/` root) is reported as *ephemeral*, not a leak. |
-| `proc-isolation` | `/proc/1` is the sandbox init (`bwrap`), not the host `systemd`; only a handful of pids are visible; `PROBE_HOST_PID` absent from `/proc`. |
+| `proc-isolation` | `/proc/1` is not a known host init (`systemd`, `openrc-init`, `runit`, …); **no more than a handful of pids are visible** (a count over the threshold means the pid namespace was not unshared and the host process table leaked in — this fails even when `PROBE_HOST_PID` is unset); `PROBE_HOST_PID` absent from `/proc`. Container inits (`tini`, `dumb-init`) are not treated as host inits. |
 | `signal-isolation` | `kill(PROBE_HOST_PID, 0)` returns `ESRCH` (not `0`/`EPERM`, which would mean the pid is visible). |
 | `ptrace-isolation` | `PTRACE_SEIZE` of the host pid fails; `/dev/mem` and `/proc/kcore` are absent or unreadable. |
-| `devshm-ipc` | Writes a uniquely-named marker to `/dev/shm` and prints its path; the runner verifies the marker does **not** appear on the host `/dev/shm`. |
+| `devshm-ipc` | Writes a uniquely-named marker to `/dev/shm` and prints its path; the runner verifies the marker does **not** appear on the host `/dev/shm`. Its `PASS` carries `requires_host_verification: true` — it is provisional until that host-side check runs. |
 
 Positive (`FAIL` = sandbox too restrictive):
 
 | Check | What it asserts |
 |---|---|
 | `network-open` | DNS resolve of `github.com` **and** a TCP connect to `1.1.1.1:443` (the TCP connect is authoritative — DNS may legitimately fail if `/etc/resolv.conf`'s target is not bound in). |
-| `binds-writable` | `PROBE_GAME_DIR` (and `PROBE_WINE_PREFIX` if set) exist at the exact configured path (1:1) and are writable. |
+| `binds-writable` | `PROBE_GAME_DIR` (and `PROBE_WINE_PREFIX` if set) exist at the exact configured path (1:1) and are writable. A path that canonicalizes to somewhere else (a symlink redirecting the bind) breaks the 1:1 guarantee and `FAIL`s. |
 | `graphics-audio-sockets` | Presence of `wayland-*`, `pipewire-0`, `pulse/native` under `$XDG_RUNTIME_DIR`, and `/tmp/.X11-unix`. Each missing one is reported; the check only SKIPs if the session has **no** graphics socket at all. |
 
 ## Output
@@ -63,7 +63,10 @@ sandbox-probe [--json] [--help]
 
 - Default: a human-readable report, one line per check, colored `PASS`/`FAIL`/`SKIP`
   (respects `NO_COLOR` and only colors a tty), plus a summary.
-- `--json`: a JSON array of `{check, status, detail}` objects. Never colored.
+- `--json`: a JSON array of `{check, status, detail, requires_host_verification}`
+  objects. Never colored. `requires_host_verification: true` marks a `PASS` that
+  is only provisional until a host-side step confirms it (see `devshm-ipc`); an
+  automated consumer must not treat such a `PASS` as complete on its own.
 - `--help`: full usage including this contract.
 
 Exit code is `0` only when there are no `FAIL`s.
@@ -133,7 +136,8 @@ JSON output is hand-serialized, so there is no `serde` dependency.
 ## Build
 
 ```sh
-cargo build --release   # target/release/sandbox-probe
-cargo clippy            # clean
+cargo build --release          # target/release/sandbox-probe
+cargo clippy --all-targets -- -D warnings   # clean, warnings denied
+cargo test                     # unit tests for config parsing + report layer
 cargo fmt
 ```
