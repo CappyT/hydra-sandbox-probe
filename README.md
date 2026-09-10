@@ -141,3 +141,34 @@ cargo clippy --all-targets -- -D warnings   # clean, warnings denied
 cargo test                     # unit tests for config parsing + report layer
 cargo fmt
 ```
+
+## Hardening contract (Hydra 2026-09-10)
+
+The probe now supports five additional checks. The original contract still
+works; unset optional inputs produce explicit SKIPs rather than a false PASS.
+A launcher testing the default hardened profile must require these checks and
+reject a missing/SKIP result (including an outdated probe executable).
+
+| Variable | Required check |
+| --- | --- |
+| `PROBE_EXPECT_HARDENING=1` | `capabilities`: effective, permitted, inheritable and ambient sets must be zero; `NoNewPrivs` must be 1. The bounding set alone does not grant a capability. |
+| `PROBE_HOST_NETNS` | `network-isolation`: host `/proc/self/ns/net` identity must differ from the probe's. |
+| `PROBE_HOST_LOOPBACK_ADDR` | A live `127.0.0.1:port` or `[::1]:port` canary owned by the runner, which must be unreachable from the probe. Required with `PROBE_HOST_NETNS`. |
+| `PROBE_FORBIDDEN_ENV` | `environment-scrub`: name of a synthetic secret the runner passed to its production scrubber. Never pass a real secret. |
+| `PROBE_READONLY_CANARY` | `shared-runtime`: existing disposable file in a shared runtime that must not be openable for writing. Absent from the sandbox is also safe. The probe never creates or overwrites it. |
+| `PROBE_SECCOMP_LEVEL=low\|medium\|high` | `seccomp-enforcement`: safe invalid syscall probes must return the expected filter errno. Tests bpf/keyctl and x32, plus userfaultfd/io_uring at medium and ptrace at high (currently x86_64 only). |
+
+A negative result for x32 may be caused by the kernel having x32 disabled.
+Use an independent interpreter test of the compiled filter to prove its x32
+policy even on such kernels. These checks exercise **enforce** mode, not audit.
+
+The Hydra selftest now supplies its production medium filter, network wrapper,
+DNS configuration and scrubbed environment. It also runs negative controls
+without the filter/network isolation, with an exposed synthetic runtime and
+an injected fake secret, requiring the four corresponding failures. Its
+separate `sandbox-security-audit.mjs` exercises pasta setup failure and refuses
+to accept payload execution on that path.
+
+A populated persistent sandbox home is valid when the runner supplies a hidden
+host sentinel. Home isolation no longer labels it a host-home leak merely
+because its filesystem is not tmpfs. No real save data needs to be touched.

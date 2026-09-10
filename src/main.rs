@@ -5,6 +5,7 @@
 
 mod checks;
 mod config;
+mod hardening;
 mod report;
 
 use config::Config;
@@ -43,6 +44,12 @@ ENVIRONMENT (the sandbox contract):
                         launcher). Must be invisible/unsignalable/untraceable
                         inside. Used by proc/signal/ptrace-isolation. SKIP the
                         pid-specific assertions if unset.
+    PROBE_EXPECT_HARDENING=1  Require zero capabilities and no_new_privs.
+    PROBE_HOST_NETNS    Host network namespace identity (readlink /proc/self/ns/net).
+    PROBE_HOST_LOOPBACK_ADDR  Live host loopback canary address (ip:port).
+    PROBE_FORBIDDEN_ENV Name of a synthetic environment secret that must be absent.
+    PROBE_READONLY_CANARY Disposable shared runtime file that must not be writable.
+    PROBE_SECCOMP_LEVEL low, medium or high; require enforcement (not audit).
     NO_COLOR            If set, disables ANSI color in the human report.
 
 CHECKS:
@@ -81,7 +88,8 @@ fn main() {
     }
 
     let cfg = Config::from_env();
-    let results = checks::run_all(&cfg);
+    let mut results = checks::run_all(&cfg);
+    results.extend(hardening::run_all());
 
     if json {
         report::print_json(&results);

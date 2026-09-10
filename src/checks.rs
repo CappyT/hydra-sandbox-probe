@@ -135,7 +135,7 @@ pub fn home_isolation(cfg: &Config) -> CheckResult {
         .map(|rd| rd.filter_map(|e| e.ok()).count())
         .unwrap_or(0);
     notes.push(format!("entries={entries}"));
-    if tmpfs == Some(false) && entries > 0 {
+    if cfg.host_sentinel.is_none() && tmpfs == Some(false) && entries > 0 {
         fail = true;
         notes.push("real home contents VISIBLE".into());
     }
