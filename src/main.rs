@@ -47,6 +47,8 @@ ENVIRONMENT (the sandbox contract):
     PROBE_EXPECT_HARDENING=1  Require zero capabilities and no_new_privs.
     PROBE_HOST_NETNS    Host network namespace identity (readlink /proc/self/ns/net).
     PROBE_HOST_LOOPBACK_ADDR  Live host loopback canary address (ip:port).
+    PROBE_SYSV_IPC_KEY Disposable host SysV key that must be absent (ENOENT).
+    PROBE_WRITE_CANARY_ID Unique id for host-verified game/Wine write canaries.
     PROBE_FORBIDDEN_ENV Name of a synthetic environment secret that must be absent.
     PROBE_READONLY_CANARY Disposable shared runtime file that must not be writable.
     PROBE_SECCOMP_LEVEL low, medium or high; require enforcement (not audit).
@@ -64,6 +66,7 @@ CHECKS:
       devshm-ipc            writes a private /dev/shm marker; PASS is provisional
                             (requires_host_verification) until the runner
                             confirms the marker is absent on the host
+      sysv-ipc-isolation    host SysV IPC segment cannot be looked up (ENOENT)
     positive (FAIL = sandbox too restrictive / broken the wrong way):
       network-open          DNS + TCP to 1.1.1.1:443 works
       binds-writable        PROBE_GAME_DIR / PROBE_WINE_PREFIX exist 1:1 (a

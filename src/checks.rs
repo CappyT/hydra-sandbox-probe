@@ -473,6 +473,12 @@ pub fn binds_writable(cfg: &Config) -> CheckResult {
 
     let mut notes: Vec<String> = Vec::new();
     let mut fail = false;
+    let write_canary_id = std::env::var("PROBE_WRITE_CANARY_ID").ok();
+    if write_canary_id.as_deref().is_some_and(|id| {
+        id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        return CheckResult::fail(NAME, "invalid PROBE_WRITE_CANARY_ID");
+    }
 
     for (var, path) in targets {
         if !path.is_dir() {
@@ -505,13 +511,41 @@ pub fn binds_writable(cfg: &Config) -> CheckResult {
                 notes.push(format!("{var}={} NOT writable: {e}", path.display()));
             }
         }
+        if let Some(id) = write_canary_id.as_deref() {
+            let target = if var == "PROBE_GAME_DIR" {
+                "game"
+            } else {
+                "wine"
+            };
+            let marker = path.join(format!(".sandbox-probe-write-{id}-{target}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+                .and_then(|mut file| file.write_all(target.as_bytes()))
+            {
+                Ok(()) => notes.push(format!(
+                    "write-canary={} (runner verifies host contents)",
+                    marker.display()
+                )),
+                Err(e) => {
+                    fail = true;
+                    notes.push(format!("cannot create write canary {var}: {e}"));
+                }
+            }
+        }
     }
 
     let detail = notes.join("; ");
     if fail {
         CheckResult::fail(NAME, detail)
     } else {
-        CheckResult::pass(NAME, detail)
+        let result = CheckResult::pass(NAME, detail);
+        if write_canary_id.is_some() {
+            result.needs_host_verification()
+        } else {
+            result
+        }
     }
 }
 

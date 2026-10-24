@@ -1,7 +1,7 @@
 //! Opt-in checks for the hardening contract. Never mutate host data.
 use crate::report::CheckResult;
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 fn enabled(key: &str) -> bool {
@@ -37,6 +37,18 @@ fn capabilities() -> CheckResult {
     }
 }
 
+fn default_gateway(routes: &str) -> Option<Ipv4Addr> {
+    routes.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"00000000") || fields.get(7) != Some(&"00000000") {
+            return None;
+        }
+        u32::from_str_radix(fields.get(2)?, 16)
+            .ok()
+            .map(|raw| Ipv4Addr::from(raw.to_le_bytes()))
+    })
+}
+
 fn network() -> CheckResult {
     const NAME: &str = "network-isolation";
     let Ok(host) = std::env::var("PROBE_HOST_NETNS") else {
@@ -55,12 +67,50 @@ fn network() -> CheckResult {
         return CheckResult::fail(NAME, "requires a live host loopback canary address");
     };
     if TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok() {
-        CheckResult::fail(NAME, "host loopback canary reachable")
+        return CheckResult::fail(NAME, "host loopback canary reachable");
+    }
+    let gateway = fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|routes| default_gateway(&routes));
+    let Some(gateway) = gateway else {
+        return CheckResult::fail(NAME, "default gateway missing or malformed");
+    };
+    let gateway_addr = SocketAddr::new(IpAddr::V4(gateway), addr.port());
+    if TcpStream::connect_timeout(&gateway_addr, Duration::from_secs(2)).is_ok() {
+        CheckResult::fail(
+            NAME,
+            format!("host loopback canary reachable through gateway {gateway}"),
+        )
     } else {
         CheckResult::pass(
             NAME,
-            "distinct network namespace; host loopback canary unreachable",
+            format!("distinct network namespace; loopback and gateway {gateway} unreachable"),
         )
+    }
+}
+
+fn sysv_ipc() -> CheckResult {
+    const NAME: &str = "sysv-ipc-isolation";
+    let Ok(raw_key) = std::env::var("PROBE_SYSV_IPC_KEY") else {
+        return CheckResult::skip(NAME, "PROBE_SYSV_IPC_KEY unset");
+    };
+    let Ok(key) = raw_key.parse::<libc::key_t>() else {
+        return CheckResult::fail(NAME, "invalid SysV IPC key");
+    };
+    if key == 0 {
+        return CheckResult::fail(NAME, "SysV IPC key must not be IPC_PRIVATE");
+    }
+    // SAFETY: lookup only. No attach, removal or mutation of the host segment.
+    let result = unsafe { libc::shmget(key, 1, 0) };
+    if result >= 0 {
+        CheckResult::fail(NAME, "host SysV IPC segment visible")
+    } else {
+        let error = std::io::Error::last_os_error().raw_os_error();
+        if error == Some(libc::ENOENT) {
+            CheckResult::pass(NAME, "host SysV IPC segment absent")
+        } else {
+            CheckResult::fail(NAME, format!("unexpected SysV IPC error: {error:?}"))
+        }
     }
 }
 
@@ -91,6 +141,35 @@ fn shared_runtime() -> CheckResult {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn i386_keyctl() -> i64 {
+    use core::arch::asm;
+    let result: i64;
+    // SAFETY: i386 keyctl with an invalid command has no side effects. rbx is
+    // preserved for the compiler; the raw return is a signed i386 syscall value.
+    unsafe {
+        asm!(
+            "push rbx",
+            "mov ebx, -1",
+            "xor edx, edx",
+            "xor esi, esi",
+            "xor edi, edi",
+            "mov eax, 288",
+            "int 0x80",
+            "pop rbx",
+            "mov {0}, rax",
+            out(reg) result,
+            out("rdx") _,
+            out("rsi") _,
+            out("rdi") _,
+            out("rcx") _,
+            out("r11") _,
+            options(preserves_flags)
+        );
+    }
+    result
+}
+
 fn seccomp() -> CheckResult {
     const NAME: &str = "seccomp-enforcement";
     let Ok(level) = std::env::var("PROBE_SECCOMP_LEVEL") else {
@@ -111,25 +190,45 @@ fn seccomp() -> CheckResult {
             probes.extend([
                 (libc::SYS_userfaultfd, -1, libc::EPERM),
                 (libc::SYS_io_uring_setup, 0, libc::ENOSYS),
+                (libc::SYS_get_mempolicy, -1, libc::EPERM),
             ]);
         }
         if level == "high" {
             probes.push((libc::SYS_ptrace, -1, libc::EPERM));
         }
+        let mut failures = Vec::new();
         for (nr, arg, expected) in probes {
             // SAFETY: invalid operations use null pointers and have no side effects.
             let rc = unsafe { libc::syscall(nr, arg, 0usize, 0usize, 0usize, 0usize, 0usize) };
             let error = std::io::Error::last_os_error().raw_os_error();
             if rc != -1 || error != Some(expected) {
-                return CheckResult::fail(
-                    NAME,
-                    format!("syscall {nr}: rc={rc}, errno={error:?}, expected {expected}"),
-                );
+                let name = match nr {
+                    libc::SYS_bpf => "bpf",
+                    libc::SYS_keyctl => "keyctl",
+                    libc::SYS_userfaultfd => "userfaultfd",
+                    libc::SYS_io_uring_setup => "io_uring_setup",
+                    libc::SYS_get_mempolicy => "get_mempolicy",
+                    libc::SYS_ptrace => "ptrace",
+                    _ => "x32",
+                };
+                failures.push(format!(
+                    "{name} (syscall {nr}): rc={rc}, errno={error:?}, expected {expected}"
+                ));
             }
+        }
+        let i386_result = i386_keyctl();
+        if i386_result != -libc::ENOSYS as i64 {
+            failures.push(format!(
+                "i386 keyctl: rc={i386_result}, expected {}",
+                -libc::ENOSYS as i64
+            ));
+        }
+        if !failures.is_empty() {
+            return CheckResult::fail(NAME, failures.join("; "));
         }
         CheckResult::pass(
             NAME,
-            format!("{level} syscall denials observed; x32 unavailable/denied"),
+            format!("{level} native/i386 syscall denials observed; x32 unavailable/denied"),
         )
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -140,6 +239,7 @@ pub fn run_all() -> Vec<CheckResult> {
     vec![
         capabilities(),
         network(),
+        sysv_ipc(),
         environment(),
         shared_runtime(),
         seccomp(),
@@ -160,5 +260,18 @@ mod tests {
             &status.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0")
         ));
         assert!(!capability_status("CapEff:\t0"));
+    }
+
+    #[test]
+    fn default_gateway_parses_little_endian_ipv4() {
+        let routes =
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                      eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert_eq!(default_gateway(routes), Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(
+            default_gateway("eth0\t0101A8C0\t0101A8C0\t0003\t0\t0\t0\tFFFFFFFF"),
+            None
+        );
+        assert_eq!(default_gateway("not a route"), None);
     }
 }
