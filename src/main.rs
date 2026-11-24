@@ -5,6 +5,7 @@
 
 mod checks;
 mod config;
+mod exposure;
 mod hardening;
 mod report;
 
@@ -52,6 +53,17 @@ ENVIRONMENT (the sandbox contract):
     PROBE_FORBIDDEN_ENV Name of a synthetic environment secret that must be absent.
     PROBE_READONLY_CANARY Disposable shared runtime file that must not be writable.
     PROBE_SECCOMP_LEVEL low, medium or high; require enforcement (not audit).
+    PROBE_BLOCKED_TCP_TARGETS  Comma list of host:port ([v6%zone]:port) the
+                        runner reached from the host and that must fail here.
+    PROBE_HOST_ABSTRACT_SOCKET  Name of a host abstract unix socket canary.
+    PROBE_ALLOWED_RUNTIME_SOCKETS  Comma list of sockets that may be connectable,
+                        relative to XDG_RUNTIME_DIR; `x11` allows /tmp/.X11-unix.
+    PROBE_HOST_MACHINE_ID  Host /etc/machine-id; the sandbox must show another.
+    PROBE_ALLOWED_SOCKET_FAMILIES  Comma list (unix,inet,inet6,netlink,...).
+                        Every other family must fail, also in a nested userns
+                        and through the i386 syscall gates.
+    PROBE_ALLOWED_NETLINK_PROTOCOLS  Comma list (route,kobject_uevent,...).
+                        Checked with the families when set.
     NO_COLOR            If set, disables ANSI color in the human report.
 
 CHECKS:
@@ -67,6 +79,15 @@ CHECKS:
                             (requires_host_verification) until the runner
                             confirms the marker is absent on the host
       sysv-ipc-isolation    host SysV IPC segment cannot be looked up (ENOENT)
+      egress-policy         forbidden host/LAN targets do not accept a connection
+      abstract-socket-isolation  host abstract unix sockets are unreachable
+      runtime-sockets       only allowlisted desktop sockets are connectable;
+                            bus, container and manager sockets never are
+      sibling-processes     helpers with capabilities or in another network
+                            namespace are closed to the payload
+      inherited-fds         nothing but stdio is inherited
+      machine-id            /etc/machine-id is not the host identity
+      socket-families       only allowlisted socket families can be created
     positive (FAIL = sandbox too restrictive / broken the wrong way):
       network-open          DNS + TCP to 1.1.1.1:443 works
       binds-writable        PROBE_GAME_DIR / PROBE_WINE_PREFIX exist 1:1 (a
@@ -93,6 +114,7 @@ fn main() {
     let cfg = Config::from_env();
     let mut results = checks::run_all(&cfg);
     results.extend(hardening::run_all());
+    results.extend(exposure::run_all());
 
     if json {
         report::print_json(&results);

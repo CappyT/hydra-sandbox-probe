@@ -177,3 +177,21 @@ failure with its wrapper exit and diagnostic required.
 A populated persistent sandbox home is valid when the runner supplies a hidden
 host sentinel. Home isolation no longer labels it a host-home leak merely
 because its filesystem is not tmpfs. No real save data needs to be touched.
+
+## Exposure contract
+
+These checks measure what the sandbox still exposes to a hostile payload. Each
+one SKIPs when its input is unset, so a launcher states its own policy.
+
+| Variable | Check |
+| --- | --- |
+| `PROBE_BLOCKED_TCP_TARGETS` | `egress-policy`: comma list of `host:port` (`[v6%zone]:port` for IPv6) that the runner reached from the host. Every target must refuse or time out. Use it for host addresses on other interfaces (bridges, VPN, link-local) and for LAN hosts. |
+| `PROBE_HOST_ABSTRACT_SOCKET` | `abstract-socket-isolation`: name of a host abstract unix socket canary. It must be unreachable. Abstract sockets follow the network namespace, not the filesystem. |
+| `PROBE_ALLOWED_RUNTIME_SOCKETS` | `runtime-sockets`: comma list of sockets that may accept a connection, relative to `$XDG_RUNTIME_DIR` (`wayland-0`, `pulse/native`); `x11` allows `/tmp/.X11-unix`. Any other connectable socket FAILs. The D-Bus, systemd, Docker, Podman and libvirt sockets always FAIL. |
+| `PROBE_EXPECT_HARDENING=1` | `sibling-processes`: no other process in the pid namespace may be inspectable from another network namespace, and no process with capabilities may be readable or traceable. `inherited-fds`: only stdio is open. |
+| `PROBE_HOST_MACHINE_ID` | `machine-id`: `/etc/machine-id` must be valid and differ from the host value. |
+| `PROBE_ALLOWED_SOCKET_FAMILIES` | `socket-families`: comma list (`unix,inet,inet6,netlink`). Every other family must fail through the native syscall, the i386 `socket` syscall and i386 `socketcall`, and again as root of a nested user and network namespace. |
+| `PROBE_ALLOWED_NETLINK_PROTOCOLS` | Comma list (`route,kobject_uevent`). Checked together with the families when set. |
+
+The i386 gates use `int 0x80`. A 64-bit process can issue it on any kernel with
+32-bit emulation, so a filter that covers only the native ABI does not hold.
