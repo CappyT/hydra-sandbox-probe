@@ -64,6 +64,7 @@ ENVIRONMENT (the sandbox contract):
                         and through the i386 syscall gates.
     PROBE_ALLOWED_NETLINK_PROTOCOLS  Comma list (route,kobject_uevent,...).
                         Checked with the families when set.
+    PROBE_SOCKETCALL_OPEN=1  i386 socketcall is out of policy; do not try it.
     NO_COLOR            If set, disables ANSI color in the human report.
 
 CHECKS:

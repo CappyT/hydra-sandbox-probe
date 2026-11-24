@@ -192,6 +192,7 @@ one SKIPs when its input is unset, so a launcher states its own policy.
 | `PROBE_HOST_MACHINE_ID` | `machine-id`: `/etc/machine-id` must be valid and differ from the host value. |
 | `PROBE_ALLOWED_SOCKET_FAMILIES` | `socket-families`: comma list (`unix,inet,inet6,netlink`). Every other family must fail through the native syscall, the i386 `socket` syscall and i386 `socketcall`, and again as root of a nested user and network namespace. |
 | `PROBE_ALLOWED_NETLINK_PROTOCOLS` | Comma list (`route,kobject_uevent`). Checked together with the families when set. |
+| `PROBE_SOCKETCALL_OPEN=1` | Declares i386 `socketcall` out of policy: the route is not tried. 32-bit glibc creates every socket through it, and seccomp cannot read the family behind its pointer, so a profile that keeps 32-bit networking leaves it open. |
 
 The i386 gates use `int 0x80`. A 64-bit process can issue it on any kernel with
 32-bit emulation, so a filter that covers only the native ABI does not hold.

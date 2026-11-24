@@ -341,6 +341,8 @@ fn int80(nr: u32, a1: u32, a2: u32, a3: u32) -> i32 {
 }
 
 /// Ways to reach socket(2): native, the i386 syscall and i386 socketcall(2).
+/// socketcall takes the family behind a pointer, so a seccomp filter cannot
+/// select on it; `PROBE_SOCKETCALL_OPEN=1` declares that route out of policy.
 fn socket_opens(family: i32, kind: i32, protocol: i32) -> Option<&'static str> {
     let close = |fd: i32| unsafe { libc::close(fd) };
     // SAFETY: socket() takes no pointers.
@@ -355,6 +357,9 @@ fn socket_opens(family: i32, kind: i32, protocol: i32) -> Option<&'static str> {
         if fd >= 0 {
             close(fd);
             return Some("i386 socket");
+        }
+        if std::env::var("PROBE_SOCKETCALL_OPEN").as_deref() == Ok("1") {
+            return None;
         }
         // SAFETY: a private low mapping holds the three socketcall arguments.
         unsafe {
@@ -463,6 +468,11 @@ fn socket_families() -> CheckResult {
             "nested userns scanned".to_string()
         }
         Err(reason) => reason,
+    };
+    let nested = if std::env::var("PROBE_SOCKETCALL_OPEN").as_deref() == Ok("1") {
+        format!("{nested}; i386 socketcall declared open, not checked")
+    } else {
+        nested
     };
     if open.is_empty() {
         CheckResult::pass(
