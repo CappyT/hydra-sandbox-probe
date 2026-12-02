@@ -8,6 +8,7 @@ mod config;
 mod exposure;
 mod hardening;
 mod report;
+mod socket_routes;
 
 use config::Config;
 
@@ -65,6 +66,10 @@ ENVIRONMENT (the sandbox contract):
     PROBE_ALLOWED_NETLINK_PROTOCOLS  Comma list (route,kobject_uevent,...).
                         Checked with the families when set.
     PROBE_SOCKETCALL_OPEN=1  i386 socketcall is out of policy; do not try it.
+    PROBE_BLOCKED_UDP_TARGETS  Comma list of host:port ([v6%zone]:port): groups,
+                        broadcast and host addresses that must refuse a datagram.
+    PROBE_BOUND_SOCKET_EGRESS_BLOCKED=1  Repeat the UDP and TCP targets on
+                        sockets bound to an interface; every send must fail.
     NO_COLOR            If set, disables ANSI color in the human report.
 
 CHECKS:
@@ -89,6 +94,9 @@ CHECKS:
       inherited-fds         nothing but stdio is inherited
       machine-id            /etc/machine-id is not the host identity
       socket-families       only allowlisted socket families can be created
+      datagram-egress       the kernel refuses a datagram to a forbidden target
+      bound-socket-egress   a socket bound to an interface reaches no forbidden
+                            target, by datagram or by TCP
     positive (FAIL = sandbox too restrictive / broken the wrong way):
       network-open          DNS + TCP to 1.1.1.1:443 works
       binds-writable        PROBE_GAME_DIR / PROBE_WINE_PREFIX exist 1:1 (a
@@ -116,6 +124,7 @@ fn main() {
     let mut results = checks::run_all(&cfg);
     results.extend(hardening::run_all());
     results.extend(exposure::run_all());
+    results.extend(socket_routes::run_all());
 
     if json {
         report::print_json(&results);

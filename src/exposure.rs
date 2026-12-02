@@ -22,7 +22,7 @@ fn list(key: &str) -> Option<Vec<String>> {
 }
 
 /// `host:port`, with an IPv6 host in brackets. A zone (`%iface`) is allowed.
-fn parse_target(raw: &str) -> Option<(String, u16)> {
+pub(crate) fn parse_target(raw: &str) -> Option<(String, u16)> {
     let (host, port) = raw.trim().rsplit_once(':')?;
     let host = host.strip_prefix('[').unwrap_or(host);
     let host = host.strip_suffix(']').unwrap_or(host);

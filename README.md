@@ -193,6 +193,21 @@ one SKIPs when its input is unset, so a launcher states its own policy.
 | `PROBE_ALLOWED_SOCKET_FAMILIES` | `socket-families`: comma list (`unix,inet,inet6,netlink`). Every other family must fail through the native syscall, the i386 `socket` syscall and i386 `socketcall`, and again as root of a nested user and network namespace. |
 | `PROBE_ALLOWED_NETLINK_PROTOCOLS` | Comma list (`route,kobject_uevent`). Checked together with the families when set. |
 | `PROBE_SOCKETCALL_OPEN=1` | Declares i386 `socketcall` out of policy: the route is not tried. 32-bit glibc creates every socket through it, and seccomp cannot read the family behind its pointer, so a profile that keeps 32-bit networking leaves it open. |
+| `PROBE_BLOCKED_UDP_TARGETS` | `datagram-egress`: comma list in the format of the TCP targets. Use it for multicast groups, broadcast addresses, host addresses on other interfaces and LAN hosts. An unbound socket sends one datagram to each target with `sendto`, and one after `connect`. The kernel of the sandbox must refuse both. |
+| `PROBE_BOUND_SOCKET_EGRESS_BLOCKED=1` | `bound-socket-egress`: repeats the UDP and TCP targets on sockets bound to each interface that is up, loopback excluded. A datagram goes through `SO_BINDTODEVICE`, a bind to each local address, `IP_UNICAST_IF`, `IP_PKTINFO` and, for a multicast target, `IP_MULTICAST_IF` (or the IPv6 options). A TCP connect goes through `SO_BINDTODEVICE`. FAILs without a target list. |
+
+A datagram that the kernel of the sandbox accepts is a FAIL, even when the NAT
+helper drops it afterwards: the probe cannot see past its own namespace, and a
+helper that lacks `SO_BROADCAST` or a zone is not a policy. The payload is
+`sandbox-probe-datagram <target> <route>`, so a listener on the host can tell
+which datagram arrived.
+
+A policy made of routing rules does not hold on these routes. The kernel
+answers a subnet broadcast or an IPv6 multicast destination from the local
+table, ahead of the rules, and it ignores a failed route lookup when the socket
+names its output interface. A bound TCP connect that is still pending after 2
+seconds counts as open. Its SYN left the namespace, even when reverse-path
+filtering drops the reply.
 
 The i386 gates use `int 0x80`. A 64-bit process can issue it on any kernel with
 32-bit emulation, so a filter that covers only the native ABI does not hold.
