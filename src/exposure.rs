@@ -210,7 +210,9 @@ fn sibling_processes() -> CheckResult {
         if foreign_netns {
             exposed.push(format!("{pid} {comm}: other network namespace inspectable"));
         } else if privileged && (readable || traced) {
-            exposed.push(format!("{pid} {comm}: privileged helper readable/traceable"));
+            exposed.push(format!(
+                "{pid} {comm}: privileged helper readable/traceable"
+            ));
         } else {
             closed += 1;
         }
