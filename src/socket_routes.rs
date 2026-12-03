@@ -337,8 +337,10 @@ impl Drop for Fd {
 
 /// Connects to every target through SO_BINDTODEVICE on every interface, all at
 /// once. Returns the connects that the namespace did not refuse. A connect that
-/// is still pending at the deadline counts: its SYN left the namespace, even
-/// when reverse-path filtering drops the reply.
+/// is still pending at the deadline counts as open. A pending connect does not
+/// prove that a SYN left: a reject whose ICMP error does not reach a bound
+/// socket (it arrives on `lo`) leaves the connect pending too. The probe stays
+/// strict and fails on both, so a refusal must be a TCP reset or a local error.
 fn bound_tcp_open(
     targets: &[(String, SocketAddr)],
     interfaces: &[Interface],
